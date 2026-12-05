@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { PROBE, absolute, candidates, linkify, shown, size, tunnelName, url } from '../hooks/register'
+import { PROBE, absolute, candidates, linkify, shorten, shown, size, toolRow, tunnelName, url } from '../hooks/register'
 import type { Env } from '../hooks/register'
 
 const ENV: Env = { base: 'vscode://vscode-remote/tunnel+tunnel-9', home: '/home/u' }
@@ -106,6 +106,37 @@ describe('helpers', () => {
     expect([97, 1024, 214937, 3 * 1024 ** 2, 1.5 * 1024 ** 3].map(size)).toEqual(['97 bytes', '1KB', '209.9KB', '3MB', '1.5GB'])
   })
 
+  test('toolRow names the row as Claude does, and skips rows Claude draws another way', () => {
+    expect(toolRow('Edit', { file_path: '/a/b.ts', old_string: 'x', new_string: 'y' })).toEqual({ name: 'Update', path: '/a/b.ts' })
+    expect(toolRow('Edit', { file_path: '/a/b.ts', old_string: '', new_string: 'y' })?.name).toBe('Create')
+    expect(toolRow('Write', { file_path: '/a/b.ts', content: '' })?.name).toBe('Write')
+    expect(toolRow('Read', { file_path: '/a/b.png' })).toEqual({ name: 'Read', path: '/a/b.png' })
+    expect(toolRow('Read', { file_path: '/a/b.ts', offset: 2, limit: 1 })).toEqual({
+      name: 'Read',
+      path: '/a/b.ts',
+      note: 'lines 2-2',
+      line: '2',
+    })
+    expect(toolRow('Read', { file_path: '/a/b.ts', limit: 5 })).toBe(null)
+    expect(toolRow('Read', { file_path: '/a/b.pdf', pages: '1-3' })).toBe(null)
+    expect(toolRow('Write', { file_path: '/h/.claude/plans/p.md', content: '' })).toBe(null)
+    expect(toolRow('Read', { file_path: '/tmp/x/tasks/b1.output' })).toBe(null)
+    expect(toolRow('Read', { file_path: 'rel.ts' })).toBe(null)
+    expect(toolRow('Bash', { command: 'ls' })).toBe(null)
+  })
+
+  test('shorten cuts the folder part and keeps the file name, as Claude does', () => {
+    // Lengths from Claude's own rows on a 130-column terminal.
+    const dir = '/tmp/claude-10000/-home-u-projects-example-repo-RichSlurmKit/00000000-1111-2222-3333-444444444444/scratchpad/pl_dev/files/base'
+    expect(shorten(`${dir}/edit_me.txt`, 130 - '● Update()'.length)).toBe(
+      '/tmp/claude-10000/-home-u-projects-example-repo-RichSlurmKit/00000000-1111-2222-3333-444444444444/scratchpa…/edit_me.txt',
+    )
+    expect(shorten(`${dir}/new.txt`, 130 - '● Write()'.length)).toBe(
+      '/tmp/claude-10000/-home-u-projects-example-repo-RichSlurmKit/00000000-1111-2222-3333-444444444444/scratchpad/pl_…/new.txt',
+    )
+    expect(shorten('~/a/b.png', 20)).toBe('~/a/b.png')
+    expect(shorten('/a/very_long_file_name.png', 10)).toBe('…_name.png')
+  })
 })
 
 const REPLY = {
@@ -295,4 +326,107 @@ test('a path that gives no answer stays text and is not asked about again', asyn
   expect(drawn).toEqual([text, text])
   expect(probed).toEqual([['/dead/data', '/gone/x', '/home/u/repo/bin/m'], ['/gone/x']])
   expect(stats).toBe(0)
+})
+
+const ROW = {
+  plugin: 'path-links',
+  component: 'ToolUse',
+  requestId: 'toolu-2',
+  surface: 'terminal',
+  viewport: { columns: 34, rows: 30 },
+  props: {
+    tool_use_id: 'toolu-2',
+    tool: 'Edit',
+    input: { file_path: '/home/u/repo/lib/deep/folder/name/file.py', old_string: 'a', new_string: 'b' },
+    isRunning: false,
+    isErrored: false,
+    isInterrupted: false,
+    isExpanded: false,
+  },
+} as const
+
+test("a finished tool row's path is drawn again as a tunnel link", async ($, on) => {
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => sh(e.argv))
+  on('session.cwd', () => ({ value: CWD }))
+  // Stands for the engine's row.
+  let engine = 0
+  on('ui.render', { component: 'ToolUse' }, ($, e) => {
+    engine += 1
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+
+  const folded = await $.ui.mount(ROW)
+  const links = await folded.findAll({ type: 'Link' })
+  await folded.unmount()
+  const expanded = await $.ui.mount({ ...ROW, requestId: 'toolu-3', props: { ...ROW.props, isExpanded: true } })
+  const full = await expanded.findAll({ type: 'Link' })
+  await expanded.unmount()
+
+  const href = 'vscode://vscode-remote/tunnel+tunnel-9/home/u/repo/lib/deep/folder/name/file.py:1'
+  // 34 columns less `● Update()`: 24 for the path, cut to keep the file name.
+  expect(links.map(l => [l.props.href, ...l.children])).toEqual([[href, 'lib/deep/folder…/file.py']])
+  expect(full.map(l => [l.props.href, ...l.children])).toEqual([[href, '/home/u/repo/lib/deep/folder/name/file.py']])
+  expect(engine).toBe(0)
+})
+
+test("a running or failed call, a desktop's row and another tool keep the engine's row", async ($, on) => {
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => sh(e.argv))
+  on('session.cwd', () => ({ value: CWD }))
+  let engine = 0
+  on('ui.render', { component: 'ToolUse' }, ($, e) => {
+    engine += 1
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+
+  const rows = [
+    { ...ROW, props: { ...ROW.props, isRunning: true } },
+    { ...ROW, props: { ...ROW.props, isErrored: true } },
+    { ...ROW, props: { ...ROW.props, tool: 'Bash', input: { command: 'ls' } } },
+    { ...ROW, surface: 'desktop' },
+  ] as const
+  for (const row of rows) {
+    const ui = await $.ui.mount(row)
+    expect(await ui.findAll({ type: 'Link' })).toEqual([])
+    await ui.unmount()
+  }
+  expect(engine).toBe(rows.length)
+})
+
+test('a read in a group Claude unfolded keeps the engine row, which holds its result', async ($, on) => {
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => sh(e.argv))
+  on('session.cwd', () => ({ value: CWD }))
+  let engine = 0
+  on('ui.render', { component: 'ToolUse' }, ($, e) => {
+    engine += 1
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine row</Text>
+  })
+  on('ui.render', { component: 'ToolGroup' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>engine group</Text>
+  })
+
+  const input = { file_path: '/home/u/fig.png' }
+  const call = { tool_use_id: 'toolu-4', tool: 'Read', input, isRunning: false, isErrored: false, isInterrupted: false }
+  const group = await $.ui.mount({
+    plugin: 'path-links',
+    component: 'ToolGroup',
+    requestId: 'group-1',
+    surface: 'terminal',
+    props: { calls: [call], isActive: false, isExpanded: true },
+  })
+  await group.unmount()
+  const row = await $.ui.mount({
+    ...ROW,
+    requestId: 'toolu-4',
+    props: { ...ROW.props, tool_use_id: 'toolu-4', tool: 'Read', input, isExpanded: true },
+  })
+  expect(await row.findAll({ type: 'Link' })).toEqual([])
+  await row.unmount()
+  expect(engine).toBe(1)
 })

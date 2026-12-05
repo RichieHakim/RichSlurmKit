@@ -16,6 +16,10 @@ import type { EngineInterface, Register } from 'claude-code'
 // Control is) are listed under the caption as `› [image] path (size)`, each
 // path a file:// link Claude builds itself. Those lines are drawn again here
 // with tunnel links.
+//
+// Read, Write and Edit rows name their file with a file:// link too. A
+// finished row's top line (`● Update(path)`) is drawn again with a tunnel
+// link; Claude still draws the result under it.
 
 export type Kind = 'file' | 'dir'
 export type Env = { base: string; home: string }
@@ -167,6 +171,35 @@ export function size(bytes: number): string {
     n /= 1024
   }
   return `${n.toFixed(1).replace(/\.0$/, '')}GB`
+}
+
+export type ToolRow = { name: string; path: string; note?: string; line?: string }
+
+// The top line Claude draws for a Read, Write or Edit call, `name(path · note)`,
+// or null for a row Claude draws another way (a plan file, an agent's output, a
+// page range) or that names no absolute path.
+export function toolRow(tool: string, input: unknown): ToolRow | null {
+  const i = (typeof input === 'object' && input !== null ? input : {}) as Record<string, unknown>
+  const path = i.file_path
+  if (typeof path !== 'string' || !path.startsWith('/')) return null
+  if (path.includes('/.claude/plans/') || path.endsWith('.output')) return null
+  if (tool === 'Write') return { name: 'Write', path }
+  if (tool === 'Edit') return { name: i.old_string === '' ? 'Create' : 'Update', path }
+  if (tool !== 'Read' || i.pages !== undefined) return null
+  const { offset, limit } = i
+  if (offset === undefined && limit === undefined) return { name: 'Read', path }
+  if (typeof offset !== 'number' || typeof limit !== 'number' || offset < 1 || limit < 1) return null
+  return { name: 'Read', path, note: `lines ${offset}-${offset + limit - 1}`, line: String(offset) }
+}
+
+// `text` cut to `room` columns as Claude cuts a path on a folded tool row: the
+// end of the folder part gives way to an ellipsis and the file name stays.
+export function shorten(text: string, room: number): string {
+  if (text.length <= room) return text
+  const slash = text.lastIndexOf('/')
+  const keep = room - 1 - (text.length - slash)
+  if (slash > 0 && keep >= 1) return `${text.slice(0, keep)}…${text.slice(slash)}`
+  return `…${text.slice(text.length - (room - 1))}`
 }
 
 // The tunnel, looked for once and again each minute until one is found. Rows
@@ -326,6 +359,57 @@ export const register: Register = on => {
       return Box({
         flexDirection: 'column',
         children: [caption, Box({ flexDirection: 'column', marginTop: 1, paddingLeft: 2, children: rows })],
+      })
+    } catch {
+      return next(e)
+    }
+  })
+
+  // The calls of a group of reads that Claude has unfolded into rows
+  // (--verbose, or ctrl+o outside fullscreen). Such a row holds its own result,
+  // so it keeps Claude's drawing. The group is drawn before its rows.
+  const grouped = new Set<string>()
+  on('ui.render', { component: 'ToolGroup' }, ($, e, next) => {
+    if (e.props.isExpanded) {
+      if (grouped.size > 5_000) grouped.clear()
+      for (const call of e.props.calls) if (call.tool_use_id !== undefined) grouped.add(call.tool_use_id)
+    }
+    return next(e)
+  })
+
+  // Running, failed and stopped calls keep Claude's row. The path isn't
+  // checked: the call that just read or wrote it found it. Folded, the label is
+  // the path as `shown` gives it, cut to one line; in ctrl+o it is whole.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const { isRunning, isErrored, isInterrupted, isExpanded } = e.props
+    const row = toolRow(e.props.tool, e.props.input)
+    if (e.surface !== 'terminal' || row === null || isRunning || isErrored || isInterrupted) return next(e)
+    if (grouped.has(e.props.tool_use_id)) return next(e)
+    try {
+      const tunnel = await findTunnel($, t, await $.clock.now())
+      if (tunnel === null) return next(e)
+      const note = row.note === undefined ? '' : ` · ${row.note}`
+      let label = row.path
+      if (isExpanded !== true) {
+        const columns = e.viewport?.columns
+        const room = columns === undefined ? 0 : columns - `● ${row.name}()`.length - note.length
+        if (room < 8) return next(e)
+        label = shorten(shown(row.path, await $.session.cwd(), tunnel.home), room)
+      }
+
+      const { Box, Text, Link } = $.ui.resolve(e)
+      const href = url(tunnel, row.path, 'file', { path: row.path, line: row.line })
+      const path = Link({ href, children: label })
+      // The name keeps its width; a long path wraps beside it.
+      return Box({
+        flexDirection: 'row',
+        children: [
+          Box({
+            flexShrink: 0,
+            children: Text({ children: [Text({ color: 'success', children: '● ' }), Text({ bold: true, children: row.name })] }),
+          }),
+          Text({ children: ['(', path, note, ')'] }),
+        ],
       })
     } catch {
       return next(e)
