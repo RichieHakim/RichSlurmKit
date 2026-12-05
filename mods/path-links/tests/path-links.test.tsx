@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { absolute, candidates, linkify, shown, size, tunnelName, url } from '../hooks/register'
+import { PROBE, absolute, candidates, linkify, shown, size, tunnelName, url } from '../hooks/register'
 import type { Env } from '../hooks/register'
 
 const ENV: Env = { base: 'vscode://vscode-remote/tunnel+tunnel-9', home: '/home/u' }
@@ -105,6 +105,7 @@ describe('helpers', () => {
     expect(shown('/lab/fig.png', CWD, ENV.home)).toBe('/lab/fig.png')
     expect([97, 1024, 214937, 3 * 1024 ** 2, 1.5 * 1024 ** 3].map(size)).toEqual(['97 bytes', '1KB', '209.9KB', '3MB', '1.5GB'])
   })
+
 })
 
 const REPLY = {
@@ -116,14 +117,26 @@ const REPLY = {
 
 const PGREP = '/home/u\n9\n11 /scratch/code --cli-data-dir /x tunnel --accept-server-license-terms --name tunnel-9\n'
 
+const ran = (stdout: string) => ({
+  value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+})
+// Stands for the host's `sh` on the mod's two commands: the tunnel lookup, and
+// the probe, which prints what each path is. A path in `silent` gets no line,
+// as when its filesystem has stopped answering.
+const sh = (argv: readonly string[], silent: readonly string[] = []) =>
+  argv[2] !== PROBE
+    ? ran(PGREP)
+    : ran(
+        argv
+          .slice(4)
+          .map((p, i) => (silent.includes(p) ? '' : `${i + 1} ${KINDS[p] === 'dir' ? 'd' : KINDS[p] === 'file' ? 'f' : '-'}\n`))
+          .join(''),
+      )
+
 test('the hook draws tunnel links on the terminal only', async ($, on) => {
   on('clock.now', () => ({ value: 0 }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: PGREP, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => sh(e.argv))
   on('session.cwd', () => ({ value: CWD }))
-  on('fs.stat', (_, e) => {
-    const kind = KINDS[e.path]
-    return kind ? { value: { kind, size: 0, mtimeMs: 0, isLink: false } } : { deny: 'ENOENT' }
-  })
   // Stands for the engine: records the text it was asked to draw.
   const drawn: string[] = []
   on('ui.render', { component: 'AssistantMessage' }, ($, e) => {
@@ -158,12 +171,8 @@ test('without a tunnel the reply is drawn as written', async ($, on) => {
 
 test('files Claude sends are listed again with tunnel links', async ($, on) => {
   on('clock.now', () => ({ value: 0 }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: PGREP, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => sh(e.argv))
   on('session.cwd', () => ({ value: CWD }))
-  on('fs.stat', (_, e) => {
-    const kind = KINDS[e.path]
-    return kind ? { value: { kind, size: 0, mtimeMs: 0, isLink: false } } : { deny: 'ENOENT' }
-  })
   // Stands for the engine: records the files it was asked to list.
   const listed: unknown[] = []
   on('ui.render', { component: 'ToolResult' }, ($, e) => {
@@ -198,19 +207,17 @@ test('files Claude sends are listed again with tunnel links', async ($, on) => {
   expect(text).toContain('› [file] /gone/report.pdf (97 bytes)')
 })
 
-test('rows drawn while the tunnel lookup runs wait for it', async ($, on) => {
+test('rows drawn while the tunnel lookup runs wait for it, and share one probe', async ($, on) => {
   on('clock.now', () => ({ value: 0 }))
   let lookups = 0
-  on('process.run', async () => {
-    lookups += 1
+  let probes = 0
+  on('process.run', async (_, e) => {
+    if (e.argv[2] === PROBE) probes += 1
+    else lookups += 1
     await Promise.resolve()
-    return { value: { exitCode: 0, stdout: PGREP, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return sh(e.argv)
   })
   on('session.cwd', () => ({ value: CWD }))
-  on('fs.stat', (_, e) => {
-    const kind = KINDS[e.path]
-    return kind ? { value: { kind, size: 0, mtimeMs: 0, isLink: false } } : { deny: 'ENOENT' }
-  })
   const drawn: string[] = []
   on('ui.render', { component: 'AssistantMessage' }, ($, e) => {
     drawn.push(e.props.text)
@@ -225,17 +232,15 @@ test('rows drawn while the tunnel lookup runs wait for it', async ($, on) => {
   await Promise.all(uis.map(ui => ui.unmount()))
 
   expect(lookups).toBe(1)
+  // Both rows name the same path: the second waits for the first row's probe.
+  expect(probes).toBe(1)
   expect(drawn).toEqual([`Wrote [/home/u/repo/bin/m](${F}:1)`, `Wrote [/home/u/repo/bin/m](${F}:1)`])
 })
 
 test("a slash command's output gets tunnel links too", async ($, on) => {
   on('clock.now', () => ({ value: 0 }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: PGREP, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => sh(e.argv))
   on('session.cwd', () => ({ value: CWD }))
-  on('fs.stat', (_, e) => {
-    const kind = KINDS[e.path]
-    return kind ? { value: { kind, size: 0, mtimeMs: 0, isLink: false } } : { deny: 'ENOENT' }
-  })
   const drawn: string[] = []
   on('ui.render', { component: 'CommandOutput' }, ($, e) => {
     drawn.push(e.props.text)
@@ -253,4 +258,41 @@ test("a slash command's output gets tunnel links too", async ($, on) => {
   await ui.unmount()
 
   expect(drawn).toEqual(['Audio: [/home/u/fig.png](vscode://vscode-remote/tunnel+tunnel-9/home/u/fig.png:1)'])
+})
+
+// A stuck network filesystem: the probe's subshell for that path is killed and
+// prints nothing, and $.fs.stat is never asked.
+test('a path that gives no answer stays text and is not asked about again', async ($, on) => {
+  let now = 0
+  on('clock.now', () => ({ value: now }))
+  const probed: string[][] = []
+  on('process.run', (_, e) => {
+    if (e.argv[2] === PROBE) probed.push(e.argv.slice(4))
+    return sh(e.argv, ['/dead/data'])
+  })
+  on('session.cwd', () => ({ value: CWD }))
+  let stats = 0
+  on('fs.stat', () => {
+    stats += 1
+    return { deny: 'ENOENT' }
+  })
+  const drawn: string[] = []
+  on('ui.render', { component: 'AssistantMessage' }, ($, e) => {
+    drawn.push(e.props.text)
+    const { Text } = $.ui.resolve(e)
+    return <Text>{e.props.text}</Text>
+  })
+
+  const props = { text: 'See /dead/data, /gone/x and /home/u/repo/bin/m', isFirstOfReply: true }
+  const first = await $.ui.mount({ ...REPLY, props, surface: 'terminal' })
+  await first.unmount()
+  // A minute on, the missing path is asked about again; the silent one is not.
+  now = 60_000
+  const second = await $.ui.mount({ ...REPLY, requestId: 'msg-2', props, surface: 'terminal' })
+  await second.unmount()
+
+  const text = `See /dead/data, /gone/x and [/home/u/repo/bin/m](${F}:1)`
+  expect(drawn).toEqual([text, text])
+  expect(probed).toEqual([['/dead/data', '/gone/x', '/home/u/repo/bin/m'], ['/gone/x']])
+  expect(stats).toBe(0)
 })

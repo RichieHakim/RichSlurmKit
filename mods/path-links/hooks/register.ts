@@ -192,34 +192,86 @@ async function lookTunnel($: EngineInterface): Promise<Env | null> {
   return name === null ? null : { base: `vscode://vscode-remote/tunnel+${name}`, home }
 }
 
+// Paths are checked in a child shell, never with $.fs.stat. A stat on a
+// network mount that has stopped answering never returns, and $.fs.stat holds
+// one of the session's eight file threads while it waits, with no time limit:
+// a few such paths freeze the session. A child that hangs is killed instead.
+//
+// Each path is checked in its own subshell, which prints `N d`, `N f` or `N -`
+// for the Nth path. One still waiting after a second is killed and prints
+// nothing. The timer writes to /dev/null so that a leftover `sleep` doesn't
+// hold the output open.
+export const PROBE = [
+  'i=0; pids=',
+  'for p do',
+  '  i=$((i + 1))',
+  '  ( if [ -d "$p" ]; then echo "$i d"; elif [ -f "$p" ]; then echo "$i f"; else echo "$i -"; fi ) &',
+  '  pids="$pids $!"',
+  'done',
+  '( sleep 1; kill -9 $pids ) >/dev/null 2>&1 &',
+  'timer=$!',
+  'wait $pids 2>/dev/null',
+  'kill "$timer" 2>/dev/null',
+].join('\n')
+
+// `kind` is null when the path is missing or gave no answer (`isSilent`).
+type Known = { kind: Kind | null; at: number; isSilent: boolean }
+// `asking` holds the paths a probe is out for, so rows drawn together share one
+// answer. `last` is the latest probe; probes run one at a time, since after a
+// restart every row is drawn at once.
+export type Seen = { kinds: Map<string, Known>; asking: Map<string, Promise<void>>; last: Promise<void> }
+
+// A missing path is asked about again after 30 s, as Claude may be about to
+// write it. A silent one waits ten minutes: asking again costs the row a second.
+const isDue = (known: Known | undefined, now: number) =>
+  known === undefined || (known.kind === null && now - known.at > (known.isSilent ? 600_000 : 30_000))
+
+async function probe($: EngineInterface, paths: readonly string[], now: number): Promise<Known[]> {
+  // Run from / in case the working directory is itself on a stuck filesystem.
+  const r = await $.process.run(['sh', '-c', PROBE, 'sh', ...paths], { cwd: '/', timeoutMs: 5_000 })
+  const said = new Map(r.stdout.split('\n').map(line => line.split(' ') as [string, string]))
+  return paths.map((_, i) => {
+    const word = said.get(String(i + 1))
+    return { kind: word === 'd' ? 'dir' : word === 'f' ? 'file' : null, at: now, isSilent: word === undefined }
+  })
+}
+
+// Fills `seen.kinds` for `paths`, probing at most 200 that are due and not
+// already being asked about.
+export async function ask($: EngineInterface, seen: Seen, paths: readonly string[], now: number): Promise<void> {
+  if (seen.kinds.size > 5_000) seen.kinds.clear()
+  const due = paths.filter(p => !seen.asking.has(p) && isDue(seen.kinds.get(p), now)).slice(0, 200)
+  if (due.length > 0) {
+    const answered = seen.last
+      .then(() => probe($, due, now))
+      // A probe that fails or is killed whole leaves every path unanswered.
+      .catch(() => due.map((): Known => ({ kind: null, at: now, isSilent: true })))
+      .then(found => {
+        due.forEach((p, i) => {
+          seen.kinds.set(p, found[i]!)
+          seen.asking.delete(p)
+        })
+      })
+    seen.last = answered
+    for (const p of due) seen.asking.set(p, answered)
+  }
+  await Promise.all(paths.map(p => seen.asking.get(p)))
+}
+
 // `markdown` with each path that exists drawn as a tunnel link, or as it was
 // when there's no tunnel or anything fails.
-type Kinds = Map<string, { kind: Kind | null; at: number }>
-async function linkedText($: EngineInterface, t: Tunnel, kinds: Kinds, markdown: string): Promise<string> {
+async function linkedText($: EngineInterface, t: Tunnel, seen: Seen, markdown: string): Promise<string> {
   try {
     const now = await $.clock.now()
     const tunnel = await findTunnel($, t, now)
     if (tunnel === null) return markdown
 
     const cwd = await $.session.cwd()
-    const paths = [...new Set(candidates(markdown).map(c => absolute(c.path, cwd, tunnel.home)))]
-    if (kinds.size > 5_000) kinds.clear()
-    await Promise.all(
-      paths
-        .filter(p => {
-          const known = kinds.get(p)
-          return known === undefined || (known.kind === null && now - known.at > 30_000)
-        })
-        .slice(0, 200)
-        .map(async p => {
-          const stat = await $.fs.stat(p).catch(() => null)
-          kinds.set(p, { kind: stat?.kind === 'file' || stat?.kind === 'dir' ? stat.kind : null, at: now })
-        }),
-    )
+    await ask($, seen, [...new Set(candidates(markdown).map(c => absolute(c.path, cwd, tunnel.home)))], now)
 
     return linkify(markdown, c => {
       const abs = absolute(c.path, cwd, tunnel.home)
-      const kind = kinds.get(abs)?.kind
+      const kind = seen.kinds.get(abs)?.kind
       return kind ? url(tunnel, abs, kind, c) : null
     })
   } catch {
@@ -229,14 +281,11 @@ async function linkedText($: EngineInterface, t: Tunnel, kinds: Kinds, markdown:
 
 export const register: Register = on => {
   const t: Tunnel = { env: null, checkedAt: -Infinity }
-  // What each absolute path is, null when missing, and when that was checked.
-  // A missing path is checked again after 30 s, as Claude may be about to
-  // write it. Cleared when it grows large.
-  const kinds: Kinds = new Map()
+  const seen: Seen = { kinds: new Map(), asking: new Map(), last: Promise.resolve() }
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
-    const text = await linkedText($, t, kinds, e.props.text)
+    const text = await linkedText($, t, seen, e.props.text)
     return text === e.props.text ? next(e) : next({ ...e, props: { ...e.props, text } })
   })
 
@@ -244,7 +293,7 @@ export const register: Register = on => {
   // makes.
   on('ui.render', { component: 'CommandOutput' }, async ($, e, next) => {
     if (e.surface !== 'terminal') return next(e)
-    const text = await linkedText($, t, kinds, e.props.text)
+    const text = await linkedText($, t, seen, e.props.text)
     return text === e.props.text ? next(e) : next({ ...e, props: { ...e.props, text } })
   })
 
@@ -255,12 +304,12 @@ export const register: Register = on => {
     const files = output?.attachments
     if (e.surface !== 'terminal' || !SENDS.has(e.props.tool) || e.props.isErrored || !files?.length) return next(e)
     try {
-      const tunnel = await findTunnel($, t, await $.clock.now())
+      const now = await $.clock.now()
+      const tunnel = await findTunnel($, t, now)
       if (tunnel === null) return next(e)
       const cwd = await $.session.cwd()
-      const exists = await Promise.all(
-        files.map(f => (f.path.startsWith('/') ? $.fs.stat(f.path).then(s => s.kind === 'file', () => false) : false)),
-      )
+      await ask($, seen, [...new Set(files.map(f => f.path).filter(p => p.startsWith('/')))], now)
+      const exists = files.map(f => seen.kinds.get(f.path)?.kind === 'file')
 
       const { Box, Text, Link } = $.ui.resolve(e)
       const rows = files.map((f, i) => {
